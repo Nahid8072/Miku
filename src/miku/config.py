@@ -1,5 +1,6 @@
 """Explicit TOML configuration with sanitized failures and no filesystem writes."""
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -9,6 +10,12 @@ from pydantic import Field, SecretStr, ValidationError, field_validator, model_v
 from miku.domain.models import Identifier, StrictModel
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+# RFC 6750 section 2.1 ``b64token`` syntax: printable ASCII only, no whitespace.
+# Shared by configuration validation and the request-time bearer verifier.
+BEARER_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9\-._~+/]+=*", re.ASCII)
+MIN_BEARER_TOKEN_LENGTH = 32
+MAX_BEARER_TOKEN_LENGTH = 512
 
 
 class ConfigurationError(ValueError):
@@ -33,11 +40,22 @@ class Settings(StrictModel):
     @field_validator("mcp_bearer_token")
     @classmethod
     def validate_bearer_token(cls, value: SecretStr | None) -> SecretStr | None:
-        """Require an explicit high-entropy local bearer token when MCP is configured."""
+        """Require an explicit high-entropy local bearer token when MCP is configured.
+
+        The token must use RFC 6750 ``b64token`` characters (ASCII letters, digits,
+        and ``-._~+/`` with optional trailing ``=``). A non-ASCII token could never
+        be compared safely or sent in an HTTP header, so it is refused at startup.
+        """
         if value is not None:
             secret = value.get_secret_value()
-            if len(secret) < 32 or len(set(secret)) < 16:
+            if (
+                len(secret) < MIN_BEARER_TOKEN_LENGTH
+                or len(secret) > MAX_BEARER_TOKEN_LENGTH
+                or len(set(secret)) < 16
+            ):
                 raise ValueError("MCP bearer tokens must be long and non-repetitive")
+            if BEARER_TOKEN_PATTERN.fullmatch(secret) is None:
+                raise ValueError("MCP bearer tokens must use RFC 6750 token characters")
         return value
 
     @model_validator(mode="after")

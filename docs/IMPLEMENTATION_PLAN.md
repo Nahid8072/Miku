@@ -59,6 +59,16 @@ execution exists only in isolated injected-policy tests. MCP connectivity is not
 authorization. See `MILESTONE_2.md` for exact verification, limitations, and the
 inherited Milestone 1 filesystem caveats. Cedar integration has not begun.
 
+## Milestone 2.1 — Pre-Cedar readiness
+- Give `list_files` a directory-aware resource derived from validated components.
+- Record the production authorization composition (ADR-019).
+- Close audit findings: non-ASCII bearer handling, SDK session-accessor canary,
+  direct dependency declarations (no SDK or dependency upgrades).
+- Document the six unrun symlink tests and the Windows CI requirement.
+
+**Milestone 2.1 implementation (2026-12-03):** complete on Linux; Windows
+execution not re-run. See `MILESTONE_2_1.md`. Production still denies everything.
+
 ## Milestone 3 — Cedar authorization
 - Implement `PolicyEngine` protocol and Cedar adapter.
 - Define Cedar schema, policies, fixture entities, and context construction.
@@ -67,6 +77,10 @@ inherited Milestone 1 filesystem caveats. Cedar integration has not begun.
 - Test allow and deny cases.
 
 **Exit gate:** policies, not hardcoded Python conditionals, decide authorization; tests cover positive, negative, and malformed policy cases.
+
+Per ADR-019, completing Milestone 3 does not enable production execution. The
+live gateway keeps denying until audit and integrity (reads) and permits (writes)
+exist.
 
 ## Milestone 4 — Approval queue and permits
 - Add pending review state for writes.

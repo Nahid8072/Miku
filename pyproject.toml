@@ -8,7 +8,17 @@ version = "0.1.0"
 description = "Engineering foundation for a local policy-enforcing MCP tool gateway"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.14.4,<3", "mcp==2.3.0"]
+# Packages imported directly by src/miku are declared here even when mcp also
+# requires them. Lower bounds equal the locked versions; the lockfile pins exact
+# versions and hashes. Upgrades are deliberate (see ADR-018).
+dependencies = [
+    "pydantic>=2.14.4,<3",
+    "mcp==2.3.0",
+    "anyio>=4.16.0,<5",
+    "httpx2>=2.17.0,<3",
+    "starlette>=1.10.0,<2",
+    "uvicorn>=0.55.0,<0.56",
+]
 
 [project.scripts]
 miku = "miku.app:main"

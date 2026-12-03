@@ -1,7 +1,7 @@
 import pytest
 
 from miku.authorization.service import ToolExecutor
-from miku.domain.models import AuthorizationDecision, FileResource, WorkspaceResource
+from miku.domain.models import AuthorizationDecision, DirectoryResource, FileResource
 from miku.workspace.errors import WorkspaceError
 from miku.workspace.models import FileContent, FileListing, WorkspaceLimits, WriteReceipt
 from miku.workspace.sandbox import RestrictedWorkspace
@@ -20,7 +20,30 @@ def test_valid_operations_use_the_same_authorization_boundary(workspace_case):
     assert len(case.policy.calls) == 6
     assert isinstance(case.policy.calls[0][1], FileResource)
     assert case.policy.calls[0][1].path == "nested/new.txt"
-    assert isinstance(case.policy.calls[-1][1], WorkspaceResource)
+    assert case.policy.calls[-1][1] == DirectoryResource(
+        workspace_id=case.context.workspace_id, path="nested"
+    )
+
+
+def test_listing_policy_distinguishes_root_from_subdirectory(workspace_case):
+    """Windows backend: a root-only listing policy cannot enumerate a subdirectory."""
+    case = workspace_case
+    case.run("write_file", "nested/secret.txt", "nested data")
+
+    class RootListingOnly:
+        def evaluate(self, request, resource):
+            if isinstance(resource, DirectoryResource) and not resource.is_root:
+                return AuthorizationDecision(effect="deny", reason="policy_denied")
+            return AuthorizationDecision(
+                effect="allow", reason="policy_allowed", policy_revision="sha256:" + "3" * 64
+            )
+
+    executor = ToolExecutor(case.workspace, policy_engine=RootListingOnly())
+    request = case.request("list_files", ".")
+    names = [entry.name for entry in executor.execute(request).entries]
+    assert "nested" in names
+    with pytest.raises(WorkspaceError, match="policy_denied"):
+        executor.execute(case.request("list_files", "nested"))
 
 
 @pytest.mark.parametrize("content", ["short", "", "longer\n" * 20])

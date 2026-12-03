@@ -5,6 +5,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from miku.workspace.errors import WorkspaceError
+from miku.workspace.paths import validate_path
+
 Identifier = Annotated[
     str, StringConstraints(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
 ]
@@ -75,9 +78,49 @@ class ToolRequest(StrictModel):
     call: ToolCall
 
 
-class WorkspaceResource(StrictModel):
-    kind: Literal["workspace"] = "workspace"
+ROOT_DIRECTORY = "."
+"""Canonical resource path for the workspace root directory."""
+
+
+def _canonical_path(path: str, *, allow_root: bool) -> tuple[str, ...]:
+    """Return validated components only when ``path`` is already in canonical form."""
+    try:
+        parts = validate_path(path, allow_root=allow_root)
+    except WorkspaceError:
+        raise ValueError("Resource paths must satisfy the workspace path grammar") from None
+    if ("/".join(parts) or ROOT_DIRECTORY) != path:
+        raise ValueError("Resource paths must be canonical")
+    return parts
+
+
+class DirectoryResource(StrictModel):
+    """A ``list_files`` target derived by ``ToolExecutor`` from validated components.
+
+    ``path`` is ``"."`` for the workspace root and otherwise the canonical
+    ``/``-joined relative directory path. Policies can therefore distinguish a
+    root listing from any subdirectory listing. The value is never copied from a
+    caller-supplied resource field; tool arguments carry no resource identity.
+    """
+
+    kind: Literal["directory"] = "directory"
     workspace_id: Identifier
+    path: RelativePath
+
+    @model_validator(mode="after")
+    def validate_path_grammar(self) -> Self:
+        """Reject non-canonical or grammar-violating directory paths."""
+        _canonical_path(self.path, allow_root=True)
+        return self
+
+    @property
+    def is_root(self) -> bool:
+        """Whether this resource names the workspace root directory."""
+        return self.path == ROOT_DIRECTORY
+
+    @classmethod
+    def from_components(cls, workspace_id: Identifier, parts: tuple[str, ...]) -> Self:
+        """Build the resource from components already returned by ``validate_path``."""
+        return cls(workspace_id=workspace_id, path="/".join(parts) or ROOT_DIRECTORY)
 
 
 class FileResource(StrictModel):
@@ -87,8 +130,19 @@ class FileResource(StrictModel):
     workspace_id: Identifier
     path: RelativePath
 
+    @model_validator(mode="after")
+    def validate_path_grammar(self) -> Self:
+        """Reject root, non-canonical, or grammar-violating file paths."""
+        _canonical_path(self.path, allow_root=False)
+        return self
 
-Resource = Annotated[WorkspaceResource | FileResource, Field(discriminator="kind")]
+    @classmethod
+    def from_components(cls, workspace_id: Identifier, parts: tuple[str, ...]) -> Self:
+        """Build the resource from non-empty components returned by ``validate_path``."""
+        return cls(workspace_id=workspace_id, path="/".join(parts))
+
+
+Resource = Annotated[DirectoryResource | FileResource, Field(discriminator="kind")]
 
 
 class AuthorizationDecision(StrictModel):

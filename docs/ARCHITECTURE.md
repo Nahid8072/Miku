@@ -1,5 +1,15 @@
 # Architecture
 
+## Implementation status - Milestone 2.1
+
+Milestone 2.1 (pre-Cedar readiness) changes no execution behavior: production
+still denies every protected call. It makes `list_files` carry its validated
+directory as a `DirectoryResource` (`"."` for the root), restricts bearer tokens
+to RFC 6750 syntax so non-ASCII input is a 401 rather than a 500, adds an
+upgrade canary for the SDK private session accessor, declares directly imported
+packages, and records the production authorization decision (ADR-017–019).
+ADR-019 governs how Cedar may be composed: Cedar alone never enables execution.
+
 ## Implementation status - Milestone 2
 
 The package contains the Milestone 1 filesystem execution boundary plus an
@@ -50,9 +60,10 @@ away before the workspace opener sees it would bypass root-link rejection.
    manager, bearer authentication middleware, session ownership binding,
    Host/Origin validation, and body-size enforcement.
 3. A static local bearer token must be explicitly configured for MCP startup.
-   It must be at least 32 characters and non-repetitive; these are format checks,
-   not proof of entropy. The verifier compares it with `hmac.compare_digest` and
-   returns only server-controlled principal data. The token is never accepted as
+   It must be 32–512 RFC 6750 `b64token` characters and non-repetitive; these are
+   format checks, not proof of entropy. The verifier rejects presented values
+   outside that grammar (including non-ASCII) as 401, compares ASCII bytes with
+   `hmac.compare_digest`, and returns only server-controlled principal data. The token is never accepted as
    an identity claim inside tool arguments.
 4. Host validation accepts only the exact configured `127.0.0.1:port` authority.
    An invalid Origin is rejected with HTTP 403; invalid Host receives the SDK's
@@ -61,6 +72,9 @@ away before the workspace opener sees it would bypass root-link rejection.
 5. Stateful sessions are server-generated and ownership-checked by the SDK. The
    gateway uses the SDK connection's session ID rather than a caller-supplied
    session or client field. A fabricated session ID is rejected before dispatch.
+   MCP 2.3.0 exposes no public accessor for it, so the gateway reads a private
+   SDK attribute and fails closed if it disappears; a canary test ties this to the
+   exact SDK pin (ADR-018).
 6. Gateway middleware strictly validates raw `tools/call` parameters before the
    SDK's permissive generated models run. Only `list_files`, `read_file`, and
    `write_file` and their exact narrow argument keys are accepted. Extra identity,
@@ -90,7 +104,10 @@ bounded local files reduce but do not eliminate this residual risk.
 
 1. Revalidate the frozen request, including nested models. Check its workspace ID.
 2. Reject ambiguous paths and oversized UTF-8 write payloads before native I/O.
-3. Derive the resource from trusted workspace state and the validated request.
+3. Derive the resource from trusted workspace state and the validated path
+   components: `DirectoryResource` for `list_files` (`"."` for the root, else the
+   relative directory) and `FileResource` for reads/writes. Callers cannot
+   supply a resource.
 4. Evaluate `PolicyEngine`; a denial never enters the filesystem runner.
 5. Prepare directory/file handles and inspect the actual opened objects.
 6. Re-evaluate policy and require the same revision. Recheck file/link metadata.
@@ -289,5 +306,7 @@ The exact structure may evolve, but keep policy, permit, workspace, and protocol
 Any unavailable database, invalid policy bundle, unrecognized tool fingerprint, malformed arguments, path-validation error, permit mismatch, or internal policy exception blocks the protected side effect and produces a sanitized audit event.
 
 Before any milestone enables successful protected calls, it must supply the minimal
-integrity and durable audit controls required above. Milestone 6 expands and hardens
+integrity and durable audit controls required above (ADR-019: production stays
+deny-by-default; Cedar Allow is necessary, never sufficient; writes also need a
+consumed intent-bound permit). Milestone 6 expands and hardens
 those controls; it is not permission to postpone them while enabling execution.

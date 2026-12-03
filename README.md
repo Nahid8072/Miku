@@ -4,7 +4,7 @@
 
 Miku is being built to sit between an MCP client and a small set of protected tools. The planned gateway evaluates requests against deterministic Cedar authorization policies, requires human approval where appropriate, binds approvals to exact actions, and executes only inside a dedicated workspace.
 
-**Current status: Milestone 2 local MCP gateway.** Three restricted filesystem operations are exposed through authenticated loopback MCP transport, but the shipped gateway still uses the deny-all policy. MCP connectivity is not permission to execute filesystem operations. No Cedar adapter, approval permits, TUI, or externally reachable listener is implemented.
+**Current status: Milestone 2.1 (pre-Cedar readiness) on the Milestone 2 local MCP gateway.** Three restricted filesystem operations are exposed through authenticated loopback MCP transport, but the shipped gateway still uses the deny-all policy. MCP connectivity is not permission to execute filesystem operations. No Cedar adapter, approval permits, TUI, or externally reachable listener is implemented.
 
 > Miku is not an AI agent and does not try to detect every prompt injection. It limits the impact of unsafe or manipulated tool requests by enforcing permissions outside the model.
 
@@ -61,6 +61,11 @@ state. Production composition still injects no permitting policy: every valid
 filesystem request is denied. Successful MCP filesystem behavior is verified
 only in isolated tests using an explicit policy fixture through `ToolExecutor`.
 
+Milestone 2.1 makes `list_files` authorization directory-aware, hardens bearer
+token handling, declares directly imported dependencies, and records in ADR-019
+that production stays deny-by-default even after Cedar lands. See
+[Milestone 2.1 verification](docs/MILESTONE_2_1.md).
+
 Cedar authorization, approvals/permits, durable audit, tool fingerprints, the
 operator control plane, and the TUI remain future work. See
 [Milestone 2 verification](docs/MILESTONE_2.md),
@@ -81,7 +86,7 @@ python -m venv .miku-data/tooling
 
 The interpreter path above is specific to the verified host. Select an installed supported interpreter on another host. On POSIX, virtual-environment executables live under `bin/` instead of `Scripts/`.
 
-`uv.lock` records exact versions and artifact hashes. The `dev` group contains pytest, Ruff, and mypy. Runtime dependencies are Pydantic and the official `mcp==2.3.0` SDK. The optional `compatibility` group contains Textual and cedarpy solely for upstream dependency probes; neither is imported by the Milestone 2 runtime.
+`uv.lock` records exact versions and artifact hashes. The `dev` group contains pytest, Ruff, and mypy. Runtime dependencies are Pydantic and the official `mcp==2.3.0` SDK, plus `anyio`, `httpx2`, `starlette`, and `uvicorn`, which Miku imports directly and declares at their locked versions. The optional `compatibility` group contains Textual and cedarpy solely for upstream dependency probes; neither is imported by the Milestone 2 runtime.
 
 ## Foundation status command
 
@@ -105,7 +110,12 @@ port = 8765
 log_level = "INFO"
 workspace_root = "workspace"
 state_dir = "state"
-# Required only for miku-server/miku-demo-client; use a unique random secret.
+gateway_id = "miku-local"
+workspace_id = "demo-workspace"
+agent_id = "demo-agent"
+# Required only for miku-server/miku-demo-client; use a unique random secret of
+# 32-512 RFC 6750 token characters (A-Z a-z 0-9 - . _ ~ + /, optional trailing =),
+# for example the output of: python -c "import secrets; print(secrets.token_urlsafe(32))"
 # mcp_bearer_token = "replace-with-at-least-32-nonrepetitive-characters"
 # mcp_max_request_bytes = 1200000
 # mcp_execution_timeout_seconds = 5

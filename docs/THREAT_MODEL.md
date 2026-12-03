@@ -38,6 +38,11 @@ Prevent an MCP caller from causing a protected tool side effect unless the reque
 | Malicious instructions in a file | Do not treat file content as authority; policy controls actual tools | Poison README with instruction; outside access denied |
 | Audit leakage | Redact secrets and avoid storing file contents | Test log output for secret canaries |
 | Unauthenticated MCP access | Require an explicit local bearer token before MCP dispatch; loopback alone is not authentication | Missing/wrong bearer token receives HTTP 401 before tool invocation |
+| Malformed bearer input (non-ASCII, whitespace, oversized) | RFC 6750 `b64token` grammar for configured and presented tokens; byte comparison | Non-ASCII header bytes receive HTTP 401, never 500; invalid configured tokens refuse startup |
+| Over-broad directory listing | `list_files` resource carries its validated directory; root (`"."`) and subdirectories are distinct | Root-only policy denies a subdirectory listing before the runner; ambiguous paths never reach policy |
+| Client-supplied resource identity | Resources derived only from pinned workspace and validated components; no resource argument exists | Extra `resource` fields rejected; resource workspace comes from the pinned workspace |
+| SDK upgrade silently changing session identity | Exact SDK pin; private accessor fails closed; canary compares policy session with server-issued `Mcp-Session-Id` | Canary and pin tests fail on any SDK change |
+| Premature production enablement after Cedar | ADR-019: deny-by-default; Cedar Allow insufficient without audit and integrity (reads) plus permits (writes); no runtime switch | Production composition denies root and subdirectory listings through MCP |
 | DNS rebinding/local browser abuse | Exact loopback Host authority validation; invalid Origin rejected; JSON content type required | Invalid Origin receives HTTP 403; invalid Host receives HTTP 421 |
 | Caller identity/session forgery | Ignore client info and identity-like tool fields; derive agent from verified token and session from SDK-owned connection state | Extra identity arguments rejected; fabricated session IDs rejected before executor dispatch |
 | Argument smuggling through permissive SDK models | Strict raw `tools/call` shape validation before SDK argument coercion | Extra, missing, wrong-type, task/input-response/request-state fields fail before dispatch |
@@ -144,6 +149,36 @@ Additional Milestone 2 limitations:
 - Milestone 1 filesystem limits remain fully applicable, including unrun real symlink
   cases, hostile same-user filesystem races, replacement metadata semantics,
   crash/staging recovery, and lack of OS sandbox isolation.
+
+## Milestone 2.1 evidence and remaining limits
+
+Milestone 2.1 ran on Linux (CPython 3.14.6 and 3.11.18) only. The new portable
+tests use the real uvicorn/MCP SDK transport and the real `ToolExecutor` with a
+workspace test double. They verified: listings pass `DirectoryResource` with
+`"."` for the root and the validated relative path otherwise, identical at both
+evaluations; a root-only policy denies subdirectory listings without entering the
+runner; ambiguous paths fail before policy; client-supplied resource fields are
+rejected; non-ASCII bearer header bytes receive 401 (the previous code returned
+500); and the policy's session ID equals the server-issued `Mcp-Session-Id`.
+
+Not verified in this milestone:
+
+- **Windows backend behavior.** No Windows run was made. The new Windows-only
+  test (`test_listing_policy_distinguishes_root_from_subdirectory`) and the
+  updated listing assertion have not executed. All Windows filesystem properties
+  rest on the Milestone 1–2 runs.
+- **Six real symlink tests have never executed anywhere.** They are
+  `test_directory_links_never_access_the_outside_target[directory_symlink-*]`
+  for `list_files`, `read_file`, `write_file`, and `test_file_symlink_is_rejected`
+  for the same three tools (`tests/security/test_workspace.py`). They skip on
+  `WinError 1314` without symlink privilege. Symlink escape protection is
+  therefore inferred from code review and junction tests, not demonstrated.
+- **Windows CI is required** before Cedar enables any successful call: a Windows
+  x64/NTFS job with symlink privilege (Developer Mode or an elevated runner) that
+  runs the full suite, fails if any of the six symlink tests skip, and records the
+  counts. The repository has no CI today.
+- `mypy src` without `--platform win32` still reports 17 unreachable-code errors
+  on Linux; strict typing is clean only when checked as Windows.
 
 ## Non-goals and claims to avoid
 - Do not claim Miku prevents prompt injection. It enforces boundaries on tool execution even if a model is manipulated.
