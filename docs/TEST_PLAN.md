@@ -1,5 +1,62 @@
 # Test Plan
 
+## Milestone 2.1 coverage
+
+New tests that run on every platform:
+
+- `tests/unit/test_resource_model.py`: root and subdirectory `DirectoryResource`
+  values are distinct; both resource models reject non-canonical, traversal,
+  drive/ADS/device, reserved, and non-ASCII paths, unknown kinds, and extra fields.
+- `tests/security/test_list_files_authorization.py`: through the real
+  `ToolExecutor` with a workspace test double, the policy receives the validated
+  directory (`"."` for root) at both evaluations; a root-only policy denies
+  subdirectories and a `public`-only policy denies root, siblings, children, and
+  case variants without entering the runner (negative); allowed listings reach
+  the runner (positive); ambiguous paths fail before policy; client-supplied
+  resource fields and other-workspace contexts are rejected; the production
+  engine denies root and subdirectory listings.
+- `tests/security/test_portable_gateway.py`: real uvicorn + MCP SDK with the test
+  double. Non-ASCII bearer header bytes get 401 (previously 500); the SDK
+  private session accessor canary checks the policy's session ID against the
+  server-issued `Mcp-Session-Id` while caller `_meta` is ignored; `mcp` and
+  `mcp-types` are pinned to 2.3.0; production composition denies listings.
+- `tests/unit/test_gateway_validation.py`: verifier and configuration accept
+  only RFC 6750 `b64token` tokens and never raise on non-ASCII input; the session
+  accessor returns `None` if SDK internals change.
+- `tests/unit/test_dependency_declarations.py`: every third-party module imported
+  by `src/miku` maps to a declared runtime dependency.
+
+Windows-only: `tests/integration/test_workspace.py` now asserts the listing
+resource path and adds a root-only listing policy test on the real backend. These
+have not been executed yet.
+
+The real-backend gateway fixture (`gateway_case`) now skips explicitly off
+Windows, like `workspace_case`, instead of failing with `unsupported_platform`.
+Those 14 tests still only run on Windows.
+
+### Outstanding: symlink tests and Windows CI
+
+Six real symlink tests have never run: the `directory_symlink` variants of
+`test_directory_links_never_access_the_outside_target` and all three variants of
+`test_file_symlink_is_rejected` (`list_files`, `read_file`, `write_file`). They
+skip on `WinError 1314`. Until they pass on Windows, symlink-escape protection is
+not a verified property. Before any milestone enables successful protected calls,
+add Windows CI (x64, local NTFS, symlink privilege via Developer Mode or an
+elevated runner) that runs the full suite with `--platform win32` typing, fails
+if any of the six skip, and records counts. A Linux job should run formatting,
+linting, `mypy --platform win32 src`, and the portable tests.
+
+### Verified commands (Linux, Milestone 2.1)
+
+```bash
+uv sync --locked --group compatibility
+uv run --locked ruff format --check .
+uv run --locked ruff check .
+uv run --locked mypy --platform win32 src
+uv run --locked --group compatibility pytest -q tests
+uv run --locked --group compatibility pytest -q tests/compatibility
+```
+
 ## Milestone 2 coverage
 
 `tests/integration/test_mcp_gateway.py` starts a real uvicorn Streamable HTTP

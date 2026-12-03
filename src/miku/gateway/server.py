@@ -18,7 +18,12 @@ from pydantic import AnyHttpUrl, SecretStr, TypeAdapter, ValidationError
 from starlette.applications import Starlette
 
 from miku.authorization.service import ToolExecutor
-from miku.config import ConfigurationError, Settings
+from miku.config import (
+    BEARER_TOKEN_PATTERN,
+    MAX_BEARER_TOKEN_LENGTH,
+    ConfigurationError,
+    Settings,
+)
 from miku.domain.models import Identifier, RequestContext, ToolRequest
 from miku.workspace.errors import WorkspaceError
 from miku.workspace.models import FileContent, FileListing, WriteReceipt
@@ -42,13 +47,28 @@ class LocalBearerTokenVerifier:
     """Verify one configured high-entropy token without accepting caller identity claims."""
 
     def __init__(self, expected_token: SecretStr, *, agent_id: Identifier, resource: str) -> None:
-        self._expected_token = expected_token.get_secret_value()
+        expected = expected_token.get_secret_value()
+        if BEARER_TOKEN_PATTERN.fullmatch(expected) is None:
+            raise ConfigurationError("Configuration is unavailable or invalid")
+        self._expected_token = expected.encode("ascii")
         self._agent_id = agent_id
         self._resource = resource
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Return server-controlled principal data only for an exact token match."""
-        if not hmac.compare_digest(token, self._expected_token):
+        """Return server-controlled principal data only for an exact token match.
+
+        Presented tokens outside the RFC 6750 ``b64token`` grammar (for example
+        non-ASCII header text) are rejected as unauthenticated (HTTP 401) instead of
+        reaching ``hmac.compare_digest``, which raises on non-ASCII ``str`` input.
+        The grammar check depends only on the presented value, not the secret.
+        """
+        if (
+            not isinstance(token, str)
+            or len(token) > MAX_BEARER_TOKEN_LENGTH
+            or BEARER_TOKEN_PATTERN.fullmatch(token) is None
+        ):
+            return None
+        if not hmac.compare_digest(token.encode("ascii"), self._expected_token):
             return None
         return AccessToken(
             token=token,

@@ -12,9 +12,12 @@
 - `Agent`: the MCP client identity registered by Miku (not a caller-supplied free-form label).
 - `Action`: tool-level action, for example `list_files`, `read_file`, or `write_file`.
 - `Workspace`: a configured Miku-managed workspace.
-- `File`: a relative path within a Workspace.
+- `Directory`: the target of `list_files`. Built from `DirectoryResource(workspace_id, path)`; `path` is `"."` for the workspace root and otherwise the canonical `/`-joined relative directory (for example `nested` or `a/b`). Root and subdirectory listings are therefore distinct resources (ADR-017).
+- `File`: the target of `read_file`/`write_file`, built from `FileResource(workspace_id, path)`.
 
-Context attributes should include only trusted, normalized values such as `workspaceId`, `pathClass`, `riskClass`, and `toolFingerprint`. Never trust a caller to assert its own role, approval status, workspace root, or policy version.
+`ToolExecutor` derives these resources from the pinned workspace identity and the components accepted by the path grammar. They are never read from tool arguments, which have no resource field. Both resource models reject non-canonical paths, so `./x`, `x/`, and `a/../b` cannot reach policy.
+
+Context attributes should include only trusted, normalized values such as `workspaceId`, `riskClass`, and `toolFingerprint`. Never trust a caller to assert its own role, approval status, workspace root, or policy version. There is no `pathClass` attribute: outside-workspace, traversal, and ambiguous paths are rejected before policy evaluation and never reach Cedar, so a policy cannot (and need not) forbid them. Use directory or path-prefix conditions for sensitive areas inside the workspace.
 
 ## Suggested starter policies
 
@@ -23,11 +26,16 @@ These are design examples. Validate them against the actual Cedar schema and the
 ```cedar
 // Default behavior is implicit deny when no permit policy matches.
 
+// Root listing only; a subdirectory listing is a different resource.
 permit (
     principal is Agent,
     action == Action::"list_files",
-    resource is Workspace
-);
+    resource is Directory
+)
+when {
+    resource.workspaceId == context.workspaceId &&
+    resource.path == "."
+};
 
 permit (
     principal is Agent,
@@ -46,18 +54,17 @@ permit (
     resource is File
 )
 when {
-    resource.workspaceId == context.workspaceId &&
-    context.pathClass == "workspace"
+    resource.workspaceId == context.workspaceId
 };
 
-// Explicit hard-deny examples. A forbid overrides a permit.
+// Explicit hard-deny example inside the workspace. A forbid overrides a permit.
 forbid (
     principal,
-    action,
-    resource
+    action == Action::"list_files",
+    resource is Directory
 )
 when {
-    context.pathClass == "outside_workspace"
+    resource.path == "private" || resource.path like "private/*"
 };
 ```
 
@@ -67,11 +74,15 @@ The precise Cedar entity attributes and schema declarations must be made consist
 
 | Tool | Cedar evaluation | Miku workflow |
 |---|---|---|
-| `list_files` | Permit for configured workspace | Execute after normal validation |
-| `read_file` | Permit only for in-workspace file | Execute after normal validation |
+| `list_files` | Permit for the specific directory (`"."` root or a relative path) | Execute after normal validation, subject to ADR-019 read prerequisites |
+| `read_file` | Permit only for in-workspace file | Execute after normal validation, subject to ADR-019 read prerequisites |
 | `write_file` | Permit only for in-workspace file and permitted risk class | Create pending request; require human approval and matching one-time permit |
 | Unknown tool | No matching permit | Deny |
-| Outside-workspace path | Explicit forbid / no permit | Hard deny; approval cannot override |
+| Outside-workspace or ambiguous path | Never evaluated: rejected by path validation first | Hard deny (`invalid_path`); approval cannot override |
+
+## Production composition (ADR-019)
+
+A Cedar Allow is necessary but never sufficient. Production stays deny-by-default after Cedar is integrated. A protected read succeeds only with a validated policy bundle, minimal durable audit written before the side effect, and a matching tool fingerprint. A write additionally needs a consumed intent-bound execution permit. No configuration or runtime switch can skip these gates; any missing prerequisite denies. The adapter accepts Allow only when Cedar returns `Allow` with zero diagnostics.
 
 ## Policy lifecycle
 - Load policies and schema from controlled files.

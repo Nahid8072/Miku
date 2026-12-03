@@ -1,12 +1,19 @@
 import asyncio
+import secrets
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 from mcp.shared.exceptions import MCPError
+from pydantic import SecretStr
 
-from miku.config import Settings
-from miku.gateway.server import create_mcp_server, strict_tool_call_parameters
+from miku.config import ConfigurationError, Settings
+from miku.gateway.server import (
+    GatewayDispatcher,
+    LocalBearerTokenVerifier,
+    create_mcp_server,
+    strict_tool_call_parameters,
+)
 
 
 @dataclass
@@ -78,3 +85,93 @@ def test_repetitive_long_bearer_token_is_rejected(tmp_path):
             state_dir=tmp_path / "state",
             mcp_bearer_token="a" * 32,
         )
+
+
+TOKEN = "Abcdefghijklmnopqrstuvwxyz0123456789-._~+/"
+
+
+def make_verifier(token: str = TOKEN) -> LocalBearerTokenVerifier:
+    return LocalBearerTokenVerifier(
+        SecretStr(token), agent_id="test-agent", resource="http://127.0.0.1:8765/mcp"
+    )
+
+
+@pytest.mark.parametrize(
+    "presented",
+    [
+        TOKEN[:-1] + "é",  # Latin-1 range, reachable through HTTP header decoding
+        "é" * len(TOKEN),
+        TOKEN + "☃",
+        "tökén",
+        TOKEN + " ",
+        " " + TOKEN,
+        TOKEN[:10] + "\x00" + TOKEN[11:],
+        "",
+        "A" * 10_000,
+    ],
+)
+def test_verifier_rejects_non_token_input_without_raising(presented):
+    assert asyncio.run(make_verifier().verify_token(presented)) is None
+
+
+def test_verifier_accepts_exact_token_and_rejects_others():
+    verifier = make_verifier()
+    accepted = asyncio.run(verifier.verify_token(TOKEN))
+    assert accepted is not None
+    assert accepted.client_id == "test-agent"
+    assert asyncio.run(verifier.verify_token(TOKEN[:-1] + "X")) is None
+    assert asyncio.run(verifier.verify_token(TOKEN + "=")) is None
+
+
+def test_verifier_refuses_construction_with_non_ascii_secret():
+    with pytest.raises(ConfigurationError):
+        make_verifier(TOKEN + "é")
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        TOKEN[:-1] + "é",
+        "éèêë" + TOKEN,
+        TOKEN[:20] + " " + TOKEN[20:],
+        TOKEN + '"',
+        TOKEN + "=x",
+        TOKEN * 20,
+    ],
+)
+def test_settings_reject_bearer_tokens_outside_rfc6750_syntax(tmp_path, token):
+    with pytest.raises(ValueError):
+        Settings(
+            workspace_root=tmp_path / "workspace",
+            state_dir=tmp_path / "state",
+            mcp_bearer_token=token,
+        )
+
+
+@pytest.mark.parametrize("token", [TOKEN, TOKEN + "==", secrets.token_urlsafe(32)])
+def test_settings_accept_rfc6750_bearer_tokens(tmp_path, token):
+    settings = Settings(
+        workspace_root=tmp_path / "workspace",
+        state_dir=tmp_path / "state",
+        mcp_bearer_token=token,
+    )
+    assert settings.mcp_bearer_token is not None
+
+
+class _NoConnectionSession:
+    pass
+
+
+@dataclass
+class _FakeContext:
+    session: Any
+
+
+def test_session_accessor_fails_closed_when_sdk_internals_change():
+    """If the SDK drops the private attribute, no session ID is produced."""
+    assert GatewayDispatcher._session_id(_FakeContext(_NoConnectionSession())) is None  # type: ignore[arg-type]
+
+    class _WrongType:
+        _connection = type("C", (), {"session_id": 123})()
+
+    assert GatewayDispatcher._session_id(_FakeContext(_WrongType())) is None  # type: ignore[arg-type]
