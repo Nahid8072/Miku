@@ -145,6 +145,56 @@ Additional Milestone 2 limitations:
   cases, hostile same-user filesystem races, replacement metadata semantics,
   crash/staging recovery, and lack of OS sandbox isolation.
 
+## Milestone 3 evidence and remaining limits
+
+The Cedar adapter is validated at construction (schema, adapter binding, and
+strict policy validation) and fails closed at evaluation. Tests with real Cedar
+show that Allow combined with a runtime evaluation error, NoDecision, malformed
+principal/resource/context values, and resources substituted for the derived one
+all deny. Through the real executor and gateway, denied calls leave the workspace
+and the outside directory byte-identical. Directory policies do not reach a
+parent, siblings, or name-prefix lookalikes. A root-only policy cannot list
+subdirectories. A policy for another workspace denies.
+
+Remaining limits: cedarpy is a community binding, so a Cedar fix depends on its
+releases. Cedar diagnostics are not yet recorded in a durable audit. Production
+still composes deny-all, so none of this enables live execution (ADR-022).
+
+## Milestone 3.1 evidence and remaining limits
+
+The audit remediation closes the confirmed Medium finding and the Low findings:
+
+- **M3-01, case variants.** Name and directory restrictions now match the
+  case-insensitive `pathKey` and key-based entity IDs (ADR-023). Through the real
+  `ToolExecutor`, `CedarPolicyEngine` and NTFS backend, `drafts/secret.txt`,
+  `drafts/SECRET.txt` and mixed-case variants are all denied with no filesystem
+  change. A subtree forbid on `drafts/private` also denies `drafts/Private/…` and
+  `drafts/PRIVATE/…`, with the directory stored as `Private`. Parent, sibling and
+  name-prefix isolation is unchanged. A policy that would match case-sensitively,
+  such as one using `resource.path` or `Directory::"ws/Private"`, is rejected
+  at load.
+- **M3-03, engine version.** The revision covers the cedarpy version and the
+  Cedar core version, and the engine refuses to load an unverified binding
+  (ADR-024).
+- **M3-02, schema binding.** Narrowed, optional, mistyped or extra-required
+  attributes and unusable hierarchies are rejected at load (ADR-025).
+- **M3-04, policy scope.** Workspace isolation stays enforced by trusted context
+  and executor checks. The guidance on scoping policies is in `POLICY_MODEL.md`.
+
+Remaining limits:
+- A directory with NTFS per-directory case sensitivity enabled is treated
+  conservatively. Distinct names that differ only in case share one key, which
+  over-restricts and never under-restricts.
+- The equivalence argument holds only for the ASCII path grammar. Widening the
+  grammar to non-ASCII names requires replacing `path_key` with the volume's
+  upcase-table semantics, and it must not use `str.casefold()`.
+- The binding fails closed if the cedarpy wheel's SBOM is missing.
+- The six Windows symlink tests still have not run on this account
+  (`WinError 1314`).
+- M3-05: the executor only checks that the revision is self-consistent across
+  its two calls. Pinning an operator-approved revision belongs to Milestone 4.
+- Production is still deny-all (ADR-022).
+
 ## Non-goals and claims to avoid
 - Do not claim Miku prevents prompt injection. It enforces boundaries on tool execution even if a model is manipulated.
 - Do not claim the process is a secure container or OS sandbox.
