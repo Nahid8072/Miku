@@ -41,7 +41,7 @@ Environment: `uv sync --locked --group compatibility` (uv 0.13.12 for locking, a
 
 | Command | Result |
 |---|---|
-| `uv run --locked ruff format --check .` | 57 files already formatted |
+| `uv run --locked ruff format --check .` | 58 files already formatted (Python and Markdown) |
 | `uv run --locked ruff check .` | All checks passed |
 | `uv run --locked mypy --platform win32 src` (strict) | No issues in 23 source files |
 | `uv run --locked mypy src` (strict, Linux platform) | 17 errors, unchanged from the audit baseline (Windows-only code is unreachable on Linux) |
