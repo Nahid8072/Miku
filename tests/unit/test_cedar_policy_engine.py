@@ -395,7 +395,9 @@ def test_incompatible_hierarchy_still_denies_if_it_reaches_evaluation(cedar, mon
             "entity File in [Workspace, Directory]", "entity File in [Workspace]"
         )
     )
-    monkeypatch.setattr(cedar, "_schema", narrowed)
+    # The engine refuses ordinary reassignment of its state (N-04), so the test
+    # swaps the schema underneath it directly.
+    monkeypatch.setitem(cedar.__dict__, "_schema", narrowed)
     assert_denied(evaluate(cedar, "read_file", "public/notes.txt"), "policy_error")
 
 

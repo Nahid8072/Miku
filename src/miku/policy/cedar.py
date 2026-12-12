@@ -11,6 +11,7 @@ official Cedar project binding. It is pinned in ``pyproject.toml``/``uv.lock``.
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from importlib import metadata
 from importlib.resources import files
@@ -25,6 +26,7 @@ from miku.domain.models import (
     AuthorizationDecision,
     DirectoryResource,
     FileResource,
+    Identifier,
     RequestContext,
     Resource,
     Revision,
@@ -67,6 +69,16 @@ MAX_BUNDLE_TEXT_BYTES: Final = 256 * 1024
 
 _RESOURCE: Final = TypeAdapter(Resource)
 _REVISION: Final = TypeAdapter(Revision)
+_IDENTIFIER: Final = TypeAdapter(Identifier)
+
+SUPPORTED_ACTIONS: Final = frozenset({"list_files", "read_file", "write_file"})
+"""The only Cedar actions a schema may declare (Milestone 3.2, ADR-027).
+
+Each is an independent ``Action`` entity with no parents: no action group, no
+inheritance between them, and no other action in the schema.
+"""
+
+_WORKSPACE_TYPES: Final = frozenset({"Workspace", "Directory", "File"})
 
 # Policies the adapter's own mapping relies on. They are validated (never
 # evaluated) against a candidate schema, so a schema that does not declare every
@@ -133,10 +145,16 @@ LoadFailure = Literal[
     "bundle_unreadable",
     "engine_unverified",
     "schema_invalid",
+    "schema_action_hierarchy",
     "schema_binding_mismatch",
     "policy_invalid",
     "policy_validation_failed",
+    "policy_template_unsupported",
     "policy_not_case_normalized",
+    "policy_resource_literal_invalid",
+    "policy_workspace_ambiguous",
+    "policy_workspace_unknown",
+    "workspace_scope_invalid",
 ]
 
 
@@ -287,17 +305,185 @@ def _case_normalized(node: object) -> bool:
     return all(_case_normalized(value) for value in node.values())
 
 
+def _policy_tree(policies_text: str) -> object:
+    """Return Cedar's JSON policy form of ``policies_text``, or None on any failure."""
+    try:
+        return json.loads(cedarpy.policies_to_json_str(policies_text))
+    except Exception:
+        return None
+
+
 def policies_are_case_normalized(policies_text: str) -> bool:
     """Return True only if no policy can match File/Directory paths case-sensitively.
 
     Parses the policies into Cedar's JSON policy format with cedarpy and checks
     the tree with ``_case_normalized``. Any conversion failure returns False.
     """
+    tree = _policy_tree(policies_text)
+    return tree is not None and _case_normalized(tree)
+
+
+def schema_action_hierarchy_is_flat(schema: cedarpy.Schema) -> bool:
+    """Return True only if every schema action is an independent Miku action.
+
+    Security-sensitive (N-01, ADR-027). Cedar derives ``Action`` entities, with
+    their transitive ``memberOf`` ancestors, from the parsed schema and adds them
+    to every entity set built against it; this is what ``action in`` evaluates.
+    This check renders that derived set (``Entities.from_json_str("[]",
+    schema=...)``, which cedarpy documents as rendering back to Cedar JSON) and
+    requires every rendered entity to be one of ``list_files``, ``read_file`` and
+    ``write_file``, of type ``Action``, with an empty ``parents`` list. Any action
+    group, any inheritance (direct, transitive, or through another namespace),
+    any extra action, a missing ``parents`` field, or any rendering failure
+    returns False. (A *missing* supported action is left to the binding probes,
+    which report ``schema_binding_mismatch``.)
+    It inspects Cedar's own parsed form, not the schema source text, so every
+    schema syntax that can express ``memberOf`` is covered.
+    """
     try:
-        tree = json.loads(cedarpy.policies_to_json_str(policies_text))
+        rendered = json.loads(str(cedarpy.Entities.from_json_str("[]", schema=schema)))
     except Exception:
         return False
-    return _case_normalized(tree)
+    if not isinstance(rendered, list):
+        return False
+    seen: set[str] = set()
+    for entity in rendered:
+        if not isinstance(entity, dict):
+            return False
+        uid = entity.get("uid")
+        if not (
+            isinstance(uid, dict)
+            and set(uid) == {"type", "id"}
+            and uid["type"] == "Action"
+            and isinstance(uid["id"], str)
+        ):
+            return False
+        if uid["id"] not in SUPPORTED_ACTIONS or uid["id"] in seen:
+            return False
+        if entity.get("parents") != []:
+            return False
+        seen.add(uid["id"])
+    return True
+
+
+def policies_have_templates(policies_text: str) -> bool:
+    """Return True if the policies contain any template or template link (N-03).
+
+    Miku has no template-linking API, so a template (a policy with ``?principal``
+    or ``?resource`` slots) can never be linked and would enforce nothing. An
+    unparseable policy set also returns True, so callers fail closed.
+    """
+    tree = _policy_tree(policies_text)
+    if not isinstance(tree, dict):
+        return True
+    return tree.get("templates") != {} or tree.get("templateLinks") not in ([], None)
+
+
+def _is_identifier(value: object) -> bool:
+    try:
+        _IDENTIFIER.validate_python(value)
+    except Exception:
+        return False
+    return True
+
+
+def _canonical_path_literal(key: str) -> bool:
+    """True if ``key`` is exactly the ``path_key`` of a path Miku can admit."""
+    try:
+        return path_key(validate_path(key, allow_root=False)) == key
+    except Exception:
+        return False
+
+
+def _is_workspace_id_attribute(node: object) -> bool:
+    return (
+        isinstance(node, dict)
+        and set(node) == {"."}
+        and isinstance(node["."], dict)
+        and node["."].get("attr") == "workspaceId"
+    )
+
+
+def _collect_workspace_literals(node: object, found: list[str]) -> bool:
+    """Collect every workspace ID a policy tree names; False if one is malformed.
+
+    Workspace IDs appear as ``Workspace::"<id>"``, as the ``<id>`` prefix of
+    ``Directory``/``File`` literals (``"<id>/<pathKey>"``), and as string
+    literals compared with ``==``/``!=`` to a ``workspaceId`` attribute. Each
+    must be a valid ``Identifier``; a ``Directory``/``File`` literal must also
+    carry a canonical, non-empty ``pathKey`` (exactly what the adapter builds).
+    Such literals can otherwise never match a real resource.
+    """
+    if isinstance(node, list):
+        return all(_collect_workspace_literals(item, found) for item in node)
+    if not isinstance(node, dict):
+        return True
+    if set(node) == {"type", "id"} and node.get("type") in _WORKSPACE_TYPES:
+        entity_id = node.get("id")
+        if not isinstance(entity_id, str):
+            return False
+        if node["type"] == "Workspace":
+            workspace, key = entity_id, None
+        else:
+            workspace, separator, key = entity_id.partition("/")
+            if separator != "/" or not _canonical_path_literal(key):
+                return False
+        if not _is_identifier(workspace):
+            return False
+        found.append(workspace)
+        return True
+    for operator in ("==", "!="):
+        if set(node) == {operator} and isinstance(node[operator], dict):
+            body = node[operator]
+            left, right = body.get("left"), body.get("right")
+            for attribute, other in ((left, right), (right, left)):
+                if (
+                    _is_workspace_id_attribute(attribute)
+                    and isinstance(other, dict)
+                    and set(other) == {"Value"}
+                    and isinstance(other["Value"], str)
+                ):
+                    if not _is_identifier(other["Value"]):
+                        return False
+                    found.append(other["Value"])
+    return all(_collect_workspace_literals(value, found) for value in node.values())
+
+
+def resource_literal_failure(
+    policies_text: str, workspace_ids: frozenset[str] | None = None
+) -> LoadFailure | None:
+    """Check workspace and resource literals in the policies (N-02, ADR-029).
+
+    Security-sensitive. Returns a load-failure code, or None if the literals are
+    acceptable:
+
+    - ``policy_resource_literal_invalid``: a workspace ID that is not a valid
+      ``Identifier``, or a ``Directory``/``File`` literal that is not
+      ``<Identifier>/<canonical pathKey>``.
+    - ``policy_workspace_ambiguous``: two workspace IDs that differ only in ASCII
+      case. Identifiers are case-exact, so one of them is almost certainly a
+      typo whose rules silently never match.
+    - ``policy_workspace_unknown``: ``workspace_ids`` was given and a literal
+      names a workspace outside it.
+
+    Multi-workspace bundles are accepted. Without ``workspace_ids`` the engine
+    does not know which workspaces are real, so a consistently misspelled
+    workspace cannot be detected (documented limitation).
+    """
+    tree = _policy_tree(policies_text)
+    if tree is None:
+        return "policy_resource_literal_invalid"
+    found: list[str] = []
+    if not _collect_workspace_literals(tree, found):
+        return "policy_resource_literal_invalid"
+    by_folded: dict[str, set[str]] = {}
+    for workspace in found:
+        by_folded.setdefault(workspace.lower(), set()).add(workspace)
+    if any(len(spellings) > 1 for spellings in by_folded.values()):
+        return "policy_workspace_ambiguous"
+    if workspace_ids is not None and not set(found) <= workspace_ids:
+        return "policy_workspace_unknown"
+    return None
 
 
 def _read_bounded_text(path: Path) -> str:
@@ -376,25 +562,67 @@ def _path_entity_id(workspace_id: str, parts: tuple[str, ...]) -> str:
     return workspace_id + "/" + path_key(parts)
 
 
+_FROZEN_STATE: Final = frozenset({"_schema", "_policies", "_revision"})
+
+
 class CedarPolicyEngine:
     """Evaluate Miku requests with Cedar; deny on anything but a clean Allow.
 
     The schema, policies, and adapter binding are parsed and validated in the
     constructor, which raises ``PolicyLoadError`` on any failure, so an engine
     instance only exists for a validated bundle. The revision is fixed for the
-    lifetime of the instance; there is no reload.
+    lifetime of the instance; there is no reload. The validated state
+    (``_schema``, ``_policies``, ``_revision``) is set once and refuses ordinary
+    reassignment or deletion (N-04, ADR-030). That stops accidental mutation; it
+    is not a boundary against deliberate in-process code, so permit validation
+    must not trust this attribute alone.
     """
 
-    def __init__(self, bundle: CedarPolicyBundle) -> None:
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in _FROZEN_STATE and name in self.__dict__:
+            raise AttributeError(f"{name} is fixed once the engine is validated")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _FROZEN_STATE:
+            raise AttributeError(f"{name} is fixed once the engine is validated")
+        object.__delattr__(self, name)
+
+    def __init__(
+        self,
+        bundle: CedarPolicyBundle,
+        *,
+        workspace_ids: Collection[str] | None = None,
+    ) -> None:
+        """Validate ``bundle`` completely or raise ``PolicyLoadError``.
+
+        ``workspace_ids``, when given, is the set of workspaces the deployment
+        actually serves; every workspace a policy literal names must be in it
+        (``policy_workspace_unknown``). It only narrows which bundles load and
+        never changes a decision, so it is not part of the revision.
+        """
         if not isinstance(bundle, CedarPolicyBundle) or not (
             isinstance(bundle.schema_text, str) and isinstance(bundle.policies_text, str)
         ):
             raise PolicyLoadError("bundle_unreadable")
+        scope: frozenset[str] | None = None
+        if workspace_ids is not None:
+            if isinstance(workspace_ids, str) or not all(
+                _is_identifier(workspace) for workspace in workspace_ids
+            ):
+                raise PolicyLoadError("workspace_scope_invalid")
+            scope = frozenset(workspace_ids)
+            if not scope:
+                raise PolicyLoadError("workspace_scope_invalid")
         cedarpy_version, engine_version = installed_engine_versions()
         try:
             schema = cedarpy.Schema.from_str(bundle.schema_text)
         except Exception:
             raise PolicyLoadError("schema_invalid") from None
+        # Before any probe: the probes use `action == ...` and cannot see an
+        # action hierarchy, which would silently widen `action in ...` permits.
+        if not schema_action_hierarchy_is_flat(schema):
+            raise PolicyLoadError("schema_action_hierarchy")
         try:
             binding = cedarpy.validate_policies(_BINDING_PROBE, schema)
             binding_ok = binding.validation_passed is True and not binding.errors
@@ -403,7 +631,7 @@ class CedarPolicyEngine:
         if not binding_ok:
             raise PolicyLoadError("schema_binding_mismatch")
         self._schema = schema
-        if not self._probe_evaluation():
+        if not (self._probe_evaluation() and self._probe_action_independence()):
             raise PolicyLoadError("schema_binding_mismatch")
         try:
             policies = cedarpy.PolicySet.from_str(bundle.policies_text)
@@ -416,8 +644,13 @@ class CedarPolicyEngine:
             policies_ok = False
         if not policies_ok:
             raise PolicyLoadError("policy_validation_failed")
+        if policies_have_templates(bundle.policies_text):
+            raise PolicyLoadError("policy_template_unsupported")
         if not policies_are_case_normalized(bundle.policies_text):
             raise PolicyLoadError("policy_not_case_normalized")
+        literal_failure = resource_literal_failure(bundle.policies_text, scope)
+        if literal_failure is not None:
+            raise PolicyLoadError(literal_failure)
         self._policies = policies
         self._revision: str = _REVISION.validate_python(
             compute_policy_revision(
@@ -465,9 +698,50 @@ class CedarPolicyEngine:
             return False
         return True
 
+    def _probe_action_independence(self) -> bool:
+        """Prove by real evaluation that no Miku action inherits from another.
+
+        Defense in depth behind ``schema_action_hierarchy_is_flat``: for every
+        probe shape, ``permit (principal, action in Action::"<other>", resource)``
+        must yield a clean Deny for each other supported action. Never raises.
+        """
+        try:
+            for tool, path, _ancestor in _PROBE_CASES:
+                probe_request = ToolRequest.model_validate(
+                    {
+                        "request_id": _PROBE_REQUEST_ID,
+                        "context": _PROBE_CONTEXT,
+                        "call": {"tool": tool, "arguments": {"path": path, "content": ""}}
+                        if tool == "write_file"
+                        else {"tool": tool, "arguments": {"path": path}},
+                    }
+                )
+                parts = validate_path(path, allow_root=tool == "list_files")
+                resource = resource_for(probe_request.call.tool, _PROBE_CONTEXT.workspace_id, parts)
+                cedar_request, entities = self._build(probe_request, resource)
+                for other in sorted(SUPPORTED_ACTIONS - {tool}):
+                    result = cedarpy.is_authorized(
+                        cedar_request,
+                        cedarpy.PolicySet.from_str(
+                            f'permit (principal, action in Action::"{other}", resource);'
+                        ),
+                        entities,
+                        schema=self._schema,
+                    )
+                    if not (
+                        isinstance(result, cedarpy.AuthzResult)
+                        and result.decision is cedarpy.Decision.Deny
+                        and result.diagnostics.errors == []
+                        and result.diagnostics.reasons == []
+                    ):
+                        return False
+        except Exception:
+            return False
+        return True
+
     @property
     def revision(self) -> str:
-        """The immutable revision of the validated bundle this engine enforces."""
+        """The revision of the validated bundle this engine enforces (set once)."""
         return self._revision
 
     def evaluate(self, request: ToolRequest, resource: Resource) -> AuthorizationDecision:

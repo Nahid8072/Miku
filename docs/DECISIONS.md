@@ -210,3 +210,34 @@ Record material decisions here using: date, status, context, decision, alternati
   - Drop PR #1's root-as-directory change and its tests, or rewrite those tests against `WorkspaceResource`.
   - Keep ADR numbers 017 to 019 for PR #1's records.
 - **Consequences:** Milestone 4 permits bind to this representation, so the reconciliation must happen before any permit format is persisted.
+
+## ADR-027 — Miku actions are independent; schema action hierarchies are rejected
+- **Date/status:** 2026-12-03; accepted for Milestone 3.2 (verification finding N-01, Low). Amends ADR-025.
+- **Context:** Cedar derives `Action` entities, with their transitive `memberOf` ancestors, from the schema and adds them to every entity set built against it. A schema with `action list_files in [write_file]` passed both ADR-025 probes, because they use `action == …`, and then `permit (…, action in Action::"write_file", …)` also authorized `list_files`. ADR-025's claim that an incompatible schema cannot produce an engine therefore did not cover the action dimension.
+- **Investigation:** cedarpy 4.12.2 exposes no schema inspection API (`Schema` has only `from_str`/`from_json_str`). It does document that `str(Entities)` renders entities back to Cedar JSON, and `Entities.from_json_str("[]", schema=…)` yields exactly the schema-derived Action entities with their transitive parents. That is Cedar's own parsed view, the same one `action in` evaluates against, independent of which schema syntax wrote it.
+- **Decision:**
+  1. **Structural check (`schema_action_hierarchy_is_flat`).** Right after the schema parses, and before any probe or policy parse, the rendered Action set must contain only `list_files`, `read_file` and `write_file`, each of type `Action` with `parents == []`. Any action group, inheritance (direct, transitive, cross-namespace), extra action, duplicate, missing `parents` field or unexpected rendering fails with `schema_action_hierarchy`. A *missing* supported action is left to the binding probe (`schema_binding_mismatch`).
+  2. **Evaluation probe (`_probe_action_independence`).** Defense in depth: for every probe shape, `permit (principal, action in Action::"<other>", resource)` must give a clean Deny for each other supported action, through the real `_build` and `is_authorized`. Failure is `schema_binding_mismatch`.
+- **Why so strict:** Miku authorizes three fixed tools. An action group would let one permit silently cover tools with different risk (a read permit becoming a write permit, or the reverse), and Milestone 4 permits bind to a single exact action. Extra, unused actions grant nothing today but cannot be proven harmless against future tools, so they are refused too. Schema text is not pattern-matched.
+- **Consequences:** The packaged schema is unchanged and loads. Policies may still use `action in [Action::"a", Action::"b"]` (a set of exact actions); that is not a hierarchy. Adding a tool later means updating `SUPPORTED_ACTIONS` with the binding.
+
+## ADR-028 — Unlinked policy templates are rejected
+- **Date/status:** 2026-12-03; accepted for Milestone 3.2 (N-03, Informational).
+- **Context:** `forbid (principal, action, resource in ?resource);` validates and loads, but an unlinked template is not a policy and enforces nothing. Miku has no template-linking API.
+- **Decision:** After validation, `policies_have_templates` reads Cedar's JSON policy form (`policies_to_json_str`). A non-empty `templates` map or `templateLinks` list, or an unparseable set, fails with `policy_template_unsupported`.
+- **Consequences:** A hard-deny cannot be written in a form that silently does nothing. Template linking stays out of scope; if it is ever added it needs its own design, linking API, revision coverage and tests.
+
+## ADR-029 — Workspace and resource literals are validated at load
+- **Date/status:** 2026-12-03; accepted for Milestone 3.2 (N-02, Informational).
+- **Context:** `forbid (…, resource in Directory::"Test-Workspace/drafts/private")` loaded beside rules for `test-workspace` and never matched. Workspace `Identifier`s are case-exact (`[A-Za-z0-9_.:-]{1,128}`), so `Test-Workspace` is a legal, different workspace. The policy engine is not told which workspaces exist, and one bundle may serve several.
+- **Decision:** `resource_literal_failure` walks Cedar's JSON policy form and collects every workspace ID named by a `Workspace::` literal, the prefix of a `Directory::`/`File::` literal, or a string compared with `==`/`!=` to a `workspaceId` attribute.
+  - Each must be a valid `Identifier`, and a `Directory`/`File` literal must be `<Identifier>/<pathKey>` where the key is exactly `path_key(validate_path(key))`. Otherwise: `policy_resource_literal_invalid` (such a literal can never match a resource the adapter builds).
+  - Two collected IDs equal under ASCII case folding but spelled differently: `policy_workspace_ambiguous`. This catches the reviewer's case.
+  - Optional `CedarPolicyEngine(bundle, workspace_ids=…)`: every collected ID must be in that set, otherwise `policy_workspace_unknown`. An empty, non-identifier or bare-string scope is `workspace_scope_invalid`. The scope changes only which bundles load, never a decision, so it is not in the revision.
+- **Consequences:** Legitimate multi-workspace bundles load. Bundles naming two workspaces that differ only in case are refused even though the grammar allows such IDs; that trade-off is deliberate. Without `workspace_ids`, a workspace misspelled consistently (and never alongside the correct spelling) still loads; callers that know their workspaces should pass the scope. Workspace IDs in other expressions (`like`, `.contains`, records) are not interpreted.
+
+## ADR-030 — Engine state is set once; revisions are not trusted from object state
+- **Date/status:** 2026-12-03; accepted for Milestone 3.2 (N-04, Informational).
+- **Context:** `engine._revision = "sha256:000…"` succeeded, after which `revision` and every decision reported the forged value. Only trusted in-process code can do this.
+- **Decision:** `CedarPolicyEngine` refuses ordinary reassignment and deletion of `_schema`, `_policies` and `_revision` once set (`AttributeError`). No `__slots__` or deeper immutability machinery is added, because Python cannot stop deliberate in-process code (`object.__setattr__`, `__dict__`) and pretending otherwise would be false assurance.
+- **Requirement for Milestone 4:** permit validation must not treat an engine attribute as the source of truth. A permit stores the revision approved by the operator in the permit store; at execution the executor compares it with the `policy_revision` of a fresh `evaluate()` decision, and the permit record itself carries its own integrity protection (store-level, not object-level). In-process code is inside the trust boundary (THREAT_MODEL).

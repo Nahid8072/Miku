@@ -93,6 +93,29 @@ The schema deliberately has no `pathClass`, `riskClass` or `toolFingerprint` yet
 Python's workspace layer rejects outside-workspace paths before policy evaluation,
 so Cedar never sees them. Approval status is never a Cedar input.
 
+### Load-time authoring checks (Milestone 3.2)
+
+Besides strict schema validation and the `pathKey` check, a bundle must pass:
+
+- **Independent actions (ADR-027).** The schema may declare only `list_files`,
+  `read_file` and `write_file`, with no `memberOf`/`in` relation of any kind and
+  no other action. Cedar's own derived Action entities are inspected, so every
+  schema syntax is covered, and an evaluation probe confirms that
+  `action in Action::"<x>"` never matches a different action. Otherwise:
+  `schema_action_hierarchy` (or `schema_binding_mismatch`). Write
+  `action in [Action::"read_file", Action::"list_files"]` to cover several
+  actions explicitly.
+- **No templates (ADR-028).** Policies with `?principal`/`?resource` slots are
+  refused (`policy_template_unsupported`); Miku cannot link them.
+- **Well-formed workspace literals (ADR-029).** `Workspace::"<id>"`,
+  `Directory::"<id>/<pathKey>"`, `File::"<id>/<pathKey>"` and
+  `workspaceId == "<id>"` comparisons must use a valid workspace identifier and a
+  canonical key (`policy_resource_literal_invalid`). A bundle may name several
+  workspaces, but not two that differ only in case
+  (`policy_workspace_ambiguous`). A caller that knows the served workspaces can
+  pass `workspace_ids=` to the engine, and then any other workspace is refused
+  (`policy_workspace_unknown`).
+
 ## Example policies
 
 The synthetic test set is `tests/fixtures/cedar/policies.cedar`. It is not a

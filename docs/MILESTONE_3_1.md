@@ -16,7 +16,7 @@
 | ID | Severity | Result |
 |---|---|---|
 | M3-01 | Medium | **Fixed.** A case-insensitive `pathKey` is used for policy matching, and policies that would match case-sensitively are rejected at load (ADR-023). |
-| M3-02 | Low | **Fixed.** The validator probe and a load-time evaluation probe reject incompatible schemas (ADR-025). |
+| M3-02 | Low | **Fixed.** The validator probe and a load-time evaluation probe reject incompatible schemas (ADR-025). The independent verification later found these probes miss action hierarchies (N-01); fixed in Milestone 3.2 (ADR-027). |
 | M3-03 | Low | **Fixed.** The revision covers the cedarpy and Cedar core versions, and the engine refuses to load an unverified binding (ADR-024). |
 | M3-04 | Info | **Documented.** Policy-scoping guidance is in `POLICY_MODEL.md`. No global authorization behavior was added. |
 | M3-09 | Info | **Closed.** All six requested test gaps now have tests. The six symlink tests are still skipped (see below). |
@@ -125,8 +125,9 @@ re-reads the installed cedarpy version and the SBOM. If either differs from the
 constants, or the SBOM is missing or unreadable, loading fails with
 `engine_unverified`.
 
-The revision is computed once in the constructor and cannot be reassigned
-afterwards. Every existing revision value changed in 3.1. No permits exist yet,
+The revision is computed once in the constructor and no API reassigns it
+afterwards. (Verification N-04: plain attribute assignment was still possible;
+Milestone 3.2 blocks ordinary reassignment, see ADR-030.) Every existing revision value changed in 3.1. No permits exist yet,
 so nothing is invalidated in practice.
 
 ## M3-02: schema-binding check
@@ -286,6 +287,8 @@ This milestone does not change production:
   filesystem layer is not an OS sandbox.
 - **PR #1 (M3-10).** It still has to be reconciled to the canonical model before
   any permit format is persisted (ADR-026).
+
+- **Verification findings N-01 to N-04** are addressed in `MILESTONE_3_2.md`.
 
 ## Milestone 4 readiness
 
